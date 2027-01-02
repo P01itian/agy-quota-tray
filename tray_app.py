@@ -11,9 +11,12 @@ from typing import Optional
 from PIL import Image, ImageDraw, ImageFont
 import pystray
 
+from autostart import is_autostart_enabled, set_autostart
 from config import AppConfig, MIN_INTERVAL_MINUTES, load_config, save_config
+from history_view import HistoryHeatmapWindow
 from notifier import AlertEngine, send_windows_notification
 from quota_provider import QuotaSnapshot, fetch_quota
+from usage_attribution import FamilyAttributionTracker
 
 INSTALL_CMD = "irm https://antigravity.google/cli/install.ps1 | iex"
 
@@ -80,6 +83,7 @@ class QuotaTrayApp:
             self.config.demo_mode = True
         self.show_on_start = show_on_start
         self.alert_engine = AlertEngine()
+        self.attribution = FamilyAttributionTracker()
         self.snapshot: Optional[QuotaSnapshot] = None
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -89,6 +93,7 @@ class QuotaTrayApp:
         self.root: Optional[tk.Tk] = None
         self.status_win: Optional[tk.Toplevel] = None
         self.settings_win: Optional[tk.Toplevel] = None
+        self.history_view: Optional[HistoryHeatmapWindow] = None
         self.icon: Optional[pystray.Icon] = None
         self._last_error_notified: str = ""
 
@@ -156,6 +161,9 @@ class QuotaTrayApp:
         with self.lock:
             self.snapshot = snap
 
+        if snap.ok:
+            self.attribution.update(snap)
+
         self._update_tray_visuals(snap)
         self.ui_queue.put("update_status_if_open")
 
@@ -198,6 +206,9 @@ class QuotaTrayApp:
     def _on_menu_settings(self, icon=None, item=None) -> None:
         self.ui_queue.put("show_settings")
 
+    def _on_menu_history(self, icon=None, item=None) -> None:
+        self.ui_queue.put("show_history")
+
     def _on_menu_test_notify(self, icon=None, item=None) -> None:
         send_windows_notification(
             "Antigravity 额度提醒（测试）",
@@ -222,6 +233,8 @@ class QuotaTrayApp:
                         self._render_status_window()
                 elif action == "show_settings":
                     self._open_settings_window()
+                elif action == "show_history":
+                    self._open_history_window()
                 elif action == "quit":
                     self._shutdown()
                     return
@@ -241,8 +254,8 @@ class QuotaTrayApp:
 
         win = tk.Toplevel(self.root)
         win.title("Antigravity 额度监控")
-        win.geometry("540x430")
-        win.minsize(480, 360)
+        win.geometry("600x560")
+        win.minsize(540, 480)
         win.configure(bg="#F8FAFC")
         self.status_win = win
         self._render_status_window()
@@ -286,6 +299,39 @@ class QuotaTrayApp:
             fg="#CBD5E1",
             bg="#0F172A",
         ).pack(anchor="w", pady=(3, 0))
+
+        # Pack footer BEFORE body so bottom buttons are never clipped or hidden
+        footer = tk.Frame(win, bg="#E2E8F0", padx=14, pady=10)
+        footer.pack(fill="x", side="bottom")
+
+        def make_btn(parent, text, command, primary=False):
+            return tk.Button(
+                parent,
+                text=text,
+                command=command,
+                font=("Microsoft YaHei UI", 9, "bold" if primary else "normal"),
+                fg="#FFFFFF" if primary else "#0F172A",
+                bg="#2563EB" if primary else "#FFFFFF",
+                activeforeground="#FFFFFF" if primary else "#0F172A",
+                activebackground="#1D4ED8" if primary else "#F1F5F9",
+                relief="solid",
+                bd=1,
+                padx=12,
+                pady=4,
+                cursor="hand2",
+            )
+
+        make_btn(footer, "立即刷新", self._on_menu_refresh, primary=True).pack(side="left")
+        make_btn(footer, "历史用量", self._open_history_window).pack(side="left", padx=(8, 0))
+        make_btn(footer, "归属明细", self._open_attribution_dialog).pack(side="left", padx=(8, 0))
+        make_btn(footer, "设置", self._open_settings_window).pack(side="left", padx=(8, 0))
+        if snap and snap.raw_output:
+            make_btn(
+                footer,
+                "原始输出",
+                lambda: self._open_raw_output_dialog(snap.raw_output),
+            ).pack(side="left", padx=(8, 0))
+        make_btn(footer, "关闭", win.destroy).pack(side="right")
 
         body = tk.Frame(win, bg="#F8FAFC", padx=16, pady=12)
         body.pack(fill="both", expand=True)
@@ -423,20 +469,71 @@ class QuotaTrayApp:
                         bg="#FFFFFF",
                     ).pack(anchor="w")
 
-        footer = tk.Frame(win, bg="#F1F5F9", padx=16, pady=10)
-        footer.pack(fill="x", side="bottom")
+                # Family Sharing Pro attribution breakdown (me vs others)
+                attr = self.attribution.get(item.bucket_key)
+                if attr is not None and snap.source != "demo":
+                    sep = tk.Frame(card, height=1, bg="#F1F5F9")
+                    sep.pack(fill="x", pady=(6, 5))
 
-        ttk.Button(footer, text="立即刷新", command=self._on_menu_refresh).pack(side="left")
-        ttk.Button(footer, text="设置", command=self._open_settings_window).pack(
-            side="left", padx=(8, 0)
-        )
-        if snap and snap.raw_output:
-            ttk.Button(
-                footer,
-                text="查看原始输出",
-                command=lambda: self._open_raw_output_dialog(snap.raw_output),
-            ).pack(side="left", padx=(8, 0))
-        ttk.Button(footer, text="关闭", command=win.destroy).pack(side="right")
+                    parts = [
+                        f"我(本机) {attr.my_used_percent:.1f}%",
+                        f"别人/其他设备 {attr.others_used_percent:.1f}%",
+                    ]
+                    if attr.baseline_used_percent > 0:
+                        parts.append(f"启动监控前已用 {attr.baseline_used_percent:.1f}%")
+                    if attr.my_calls > 0:
+                        parts.append(f"本机调用 {attr.my_calls} 次")
+
+                    tk.Label(
+                        card,
+                        text="家庭共享归属（估算）：" + "  ·  ".join(parts),
+                        font=("Microsoft YaHei UI", 8),
+                        fg="#334155",
+                        bg="#FFFFFF",
+                    ).pack(anchor="w")
+
+                    # Mini stacked bar for consumed portion (blue=me, orange=others, slate=baseline)
+                    total_used = max(
+                        0.01,
+                        attr.my_used_percent
+                        + attr.others_used_percent
+                        + attr.baseline_used_percent,
+                    )
+                    if item.used_percent > 0:
+                        sbar = tk.Canvas(
+                            card, height=6, bg="#F1F5F9", highlightthickness=0
+                        )
+                        sbar.pack(fill="x", pady=(3, 0))
+                        sbar.update_idletasks()
+                        sw = max(sbar.winfo_width(), 440)
+                        x = 0
+                        w_me = int(sw * (attr.my_used_percent / total_used))
+                        w_oth = int(sw * (attr.others_used_percent / total_used))
+                        w_base = max(0, sw - w_me - w_oth) if attr.baseline_used_percent > 0 else 0
+                        if w_me > 0:
+                            sbar.create_rectangle(x, 0, x + w_me, 6, fill="#2563EB", width=0)
+                            x += w_me
+                        if w_oth > 0:
+                            sbar.create_rectangle(x, 0, x + w_oth, 6, fill="#F97316", width=0)
+                            x += w_oth
+                        if w_base > 0:
+                            sbar.create_rectangle(x, 0, x + w_base, 6, fill="#CBD5E1", width=0)
+
+            if snap.source != "demo":
+                tk.Label(
+                    body,
+                    text="注：蓝色=我(本机) · 橙色=别人/其他设备 · 灰色=启动监控前已用（下次重置后归零）。",
+                    font=("Microsoft YaHei UI", 8),
+                    fg="#64748B",
+                    bg="#F8FAFC",
+                ).pack(anchor="w", pady=(4, 0))
+
+    def _open_history_window(self) -> None:
+        if self.root is None:
+            return
+        if self.history_view is None:
+            self.history_view = HistoryHeatmapWindow(self.root)
+        self.history_view.open()
 
     def _open_raw_output_dialog(self, raw_text: str) -> None:
         dlg = tk.Toplevel(self.root)
@@ -445,6 +542,45 @@ class QuotaTrayApp:
         txt = scrolledtext.ScrolledText(dlg, font=("Consolas", 9), wrap="word")
         txt.pack(fill="both", expand=True, padx=10, pady=10)
         txt.insert("1.0", raw_text)
+        txt.configure(state="disabled")
+
+    def _open_attribution_dialog(self) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title("家庭共享 Pro 消耗归属明细（估算）")
+        dlg.geometry("560x380")
+        txt = scrolledtext.ScrolledText(dlg, font=("Microsoft YaHei UI", 9), wrap="word")
+        txt.pack(fill="both", expand=True, padx=10, pady=10)
+
+        lines = [
+            "统计原理：每次刷新比对 `agy usage` 额度变化与本机 Antigravity 日志。",
+            "• 刷新间隔内本机有 Gemini 调用 → 计入「我（本机）」",
+            "• 刷新间隔内本机无 Gemini 调用 → 计入「别人 / 其他设备」",
+            "• 监控启动前已消耗的存量额度 → 标记为「启动监控前已用」，下次重置后自动归零。",
+            "=" * 56,
+            "",
+        ]
+        all_attr = self.attribution.get_all()
+        if not all_attr:
+            lines.append("暂无归属记录，请先刷新一次实时额度。")
+        else:
+            for key, attr in all_attr.items():
+                lines.append(f"【{key.replace('::', ' - ')}】（重置：{attr.reset_info or '未知'}）")
+                lines.append(
+                    f"  我(本机): {attr.my_used_percent:.1f}%（本机调用 {attr.my_calls} 次） | "
+                    f"别人/其他设备: {attr.others_used_percent:.1f}% | "
+                    f"启动监控前已用: {attr.baseline_used_percent:.1f}%"
+                )
+                if attr.events:
+                    lines.append("  最近消耗记录：")
+                    for ev in reversed(attr.events[-12:]):
+                        who = "我(本机)" if ev.get("owner") == "me" else "别人/其他设备"
+                        calls_s = f"（本机 {ev.get('local_calls', 0)} 次调用）" if ev.get("owner") == "me" else "（本机无调用）"
+                        lines.append(f"    {ev.get('time')}  消耗 +{ev.get('delta_percent', 0):.1f}%  → {who}{calls_s}")
+                else:
+                    lines.append("  （本周期监控以来暂无新增额度消耗）")
+                lines.append("")
+
+        txt.insert("1.0", "\n".join(lines))
         txt.configure(state="disabled")
 
     def _open_settings_window(self) -> None:
@@ -456,7 +592,7 @@ class QuotaTrayApp:
 
         win = tk.Toplevel(self.root)
         win.title("额度提醒设置")
-        win.geometry("460x340")
+        win.geometry("460x375")
         win.resizable(False, False)
         self.settings_win = win
 
@@ -477,6 +613,11 @@ class QuotaTrayApp:
         tk.Label(frame, text="自定义 agy.exe 路径（留空则自动查找）：").pack(anchor="w")
         agy_var = tk.StringVar(value=cfg.agy_path)
         ttk.Entry(frame, textvariable=agy_var, width=42).pack(fill="x", pady=(4, 10))
+
+        autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        ttk.Checkbutton(
+            frame, text="开机自启动（登录后自动静默运行在系统托盘）", variable=autostart_var
+        ).pack(anchor="w", pady=(2, 4))
 
         demo_var = tk.BooleanVar(value=cfg.demo_mode)
         ttk.Checkbutton(
@@ -517,6 +658,10 @@ class QuotaTrayApp:
                 demo_mode=demo_var.get(),
             ).normalized()
             save_config(new_cfg)
+            try:
+                set_autostart(autostart_var.get())
+            except Exception as exc:
+                messagebox.showwarning("开机自启设置失败", f"配置已保存，但更新开机自启失败：{exc}", parent=win)
             with self.lock:
                 self.config = new_cfg
             self.refresh_event.set()
@@ -547,6 +692,7 @@ class QuotaTrayApp:
 
         menu = pystray.Menu(
             pystray.MenuItem("查看详细额度", self._on_menu_status, default=True),
+            pystray.MenuItem("历史用量与热力图", self._on_menu_history),
             pystray.MenuItem("立即刷新", self._on_menu_refresh),
             pystray.MenuItem("设置阈值与间隔...", self._on_menu_settings),
             pystray.MenuItem("测试桌面通知", self._on_menu_test_notify),

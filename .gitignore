@@ -4,5 +4,7 @@ __pycache__/
 *.log
 config.json
 state.json
+attribution_state.json
+daily_history.json
 .DS_Store
 Thumbs.db

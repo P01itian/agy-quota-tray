@@ -8,10 +8,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from datetime import datetime, timedelta, timezone
+
 from config import AppConfig, load_config, save_config
+from history_store import (
+    DayUsageRecord,
+    build_merged_daily_history,
+    compute_history_summary,
+    record_quota_delta,
+)
+from history_view import level_for_value
 from notifier import AlertEngine
 from quota_provider import QuotaItem, QuotaSnapshot, parse_usage_json, parse_usage_text
 from tray_app import create_tray_icon_image
+from usage_attribution import FamilyAttributionTracker
 
 
 class TestQuotaParser(unittest.TestCase):
@@ -146,6 +156,73 @@ class TestConfigAndIcon(unittest.TestCase):
         self.assertEqual(black_img.getpixel((32, 48)), (17, 24, 39, 255))
         err_img = create_tray_icon_image(None, None, ok=False)
         self.assertEqual(err_img.size, (64, 64))
+
+
+class TestFamilyAttribution(unittest.TestCase):
+    def test_me_vs_others_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "attr.json"
+            tracker = FamilyAttributionTracker(state_path=state_path, brain_dir=Path(tmp) / "empty")
+            t0 = datetime(2027, 1, 2, 8, 0, tzinfo=timezone.utc)
+
+            # 1) Initial baseline at 20% used
+            s1 = QuotaSnapshot(ok=True, items=[QuotaItem("Gemini Models", "每周额度", 20.0, 80.0, "01-05 12:00")])
+            tracker.update(s1, now_utc=t0)
+            a1 = tracker.get("Gemini Models::每周额度")
+            self.assertAlmostEqual(a1.baseline_used_percent, 20.0)
+            self.assertAlmostEqual(a1.my_used_percent, 0.0)
+            self.assertAlmostEqual(a1.others_used_percent, 0.0)
+
+            # 2) +5% with 0 local calls => others
+            s2 = QuotaSnapshot(ok=True, items=[QuotaItem("Gemini Models", "每周额度", 25.0, 75.0, "01-05 12:00")])
+            tracker.update(s2, now_utc=t0 + timedelta(minutes=10), activity_override=(0, 0))
+            a2 = tracker.get("Gemini Models::每周额度")
+            self.assertAlmostEqual(a2.others_used_percent, 5.0)
+            self.assertAlmostEqual(a2.my_used_percent, 0.0)
+
+            # 3) +3.5% with 4 local calls => me
+            s3 = QuotaSnapshot(ok=True, items=[QuotaItem("Gemini Models", "每周额度", 28.5, 71.5, "01-05 12:00")])
+            tracker.update(s3, now_utc=t0 + timedelta(minutes=20), activity_override=(4, 5000))
+            a3 = tracker.get("Gemini Models::每周额度")
+            self.assertAlmostEqual(a3.my_used_percent, 3.5)
+            self.assertEqual(a3.my_calls, 4)
+            self.assertAlmostEqual(a3.others_used_percent, 5.0)
+
+            # 4) Reset window changes & used drops to 1.0% with 0 local calls => baseline=0, others=1.0
+            s4 = QuotaSnapshot(ok=True, items=[QuotaItem("Gemini Models", "每周额度", 1.0, 99.0, "01-12 12:00")])
+            tracker.update(s4, now_utc=t0 + timedelta(hours=1), activity_override=(0, 0))
+            a4 = tracker.get("Gemini Models::每周额度")
+            self.assertAlmostEqual(a4.baseline_used_percent, 0.0)
+            self.assertAlmostEqual(a4.my_used_percent, 0.0)
+            self.assertAlmostEqual(a4.others_used_percent, 1.0)
+
+
+class TestHistoryStoreAndHeatmap(unittest.TestCase):
+    def test_daily_record_and_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hpath = Path(tmp) / "daily_history.json"
+            t_day = datetime(2027, 1, 2, 16, 0, tzinfo=timezone.utc)
+            record_quota_delta("Gemini Models::5小时额度", 4.5, "me", local_calls=5, local_tokens=8000, when_local=t_day, path=hpath)
+            record_quota_delta("Gemini Models::5小时额度", 2.0, "others", when_local=t_day, path=hpath)
+            records = build_merged_daily_history(history_path=hpath, brain_dir=Path(tmp) / "none")
+            day_key = t_day.astimezone().strftime("%Y-%m-%d")
+            self.assertIn(day_key, records)
+            rec = records[day_key]
+            self.assertAlmostEqual(rec.my_quota_pct, 4.5)
+            self.assertAlmostEqual(rec.others_quota_pct, 2.0)
+            self.assertAlmostEqual(rec.total_quota_pct, 6.5)
+
+            summary = compute_history_summary(records, today_date=t_day.astimezone().date())
+            self.assertEqual(summary["streak"], 1)
+            self.assertEqual(summary["active_days_count"], 1)
+            self.assertAlmostEqual(summary["last7_pct"], 6.5)
+
+    def test_heatmap_levels(self) -> None:
+        self.assertEqual(level_for_value(0, 10), 0)
+        self.assertEqual(level_for_value(2, 10), 1)
+        self.assertEqual(level_for_value(5, 10), 2)
+        self.assertEqual(level_for_value(7, 10), 3)
+        self.assertEqual(level_for_value(10, 10), 4)
 
 
 if __name__ == "__main__":
